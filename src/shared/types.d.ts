@@ -418,6 +418,7 @@ interface IMihomoTunConfig {
   'auto-route'?: boolean
   'auto-redirect'?: boolean
   'auto-detect-interface'?: boolean
+  'dns-mode'?: 'disabled' | 'native' | 'hijack'
   'dns-hijack'?: string[]
   device?: string
   mtu?: number

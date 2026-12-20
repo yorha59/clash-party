@@ -20,6 +20,32 @@ function cloneDefaultControledMihomoConfig(): Partial<IMihomoConfig> {
   return JSON.parse(JSON.stringify(defaultControledMihomoConfig)) as Partial<IMihomoConfig>
 }
 
+function migrateHappyEyeballsDefaults(config: Partial<IMihomoConfig>): boolean {
+  // Older installations disabled both AAAA resolution and TCP racing by default.
+  // Keep an explicitly disabled top-level IPv6 setting intact, but migrate the
+  // old default so existing profiles can use Mihomo's dual-stack fallback.
+  if (config.ipv6 === false) return false
+
+  let changed = false
+  if (config['tcp-concurrent'] === false) {
+    config['tcp-concurrent'] = true
+    changed = true
+  }
+  if (config.dns?.ipv6 === false) {
+    config.dns.ipv6 = true
+    changed = true
+  }
+  if (config.dns?.['enhanced-mode'] === 'fake-ip' && config.dns['fake-ip-filter']?.includes('*')) {
+    config.dns['fake-ip-filter'] = config.dns['fake-ip-filter'].filter((item) => item !== '*')
+    changed = true
+  }
+  if (config.tun && !config.tun['dns-mode']) {
+    config.tun['dns-mode'] = 'hijack'
+    changed = true
+  }
+  return changed
+}
+
 export async function getControledMihomoConfig(force = false): Promise<Partial<IMihomoConfig>> {
   if (force || !controledMihomoConfig) {
     if (existsSync(controledMihomoConfigPath())) {
@@ -52,6 +78,17 @@ export async function getControledMihomoConfig(force = false): Promise<Partial<I
   }
   if (typeof controledMihomoConfig !== 'object')
     controledMihomoConfig = cloneDefaultControledMihomoConfig()
+
+  if (migrateHappyEyeballsDefaults(controledMihomoConfig)) {
+    try {
+      await atomicWriteFile(controledMihomoConfigPath(), stringify(controledMihomoConfig), {
+        encoding: 'utf8'
+      })
+      controledMihomoLogger.info('Enabled Mihomo dual-stack connection fallback defaults')
+    } catch (error) {
+      controledMihomoLogger.warn('Failed to persist Mihomo dual-stack fallback defaults', error)
+    }
+  }
   return controledMihomoConfig
 }
 

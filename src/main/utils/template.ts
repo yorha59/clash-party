@@ -97,7 +97,7 @@ export const defaultControledMihomoConfig: Partial<IMihomoConfig> = {
   'tproxy-port': DEFAULT_MIHOMO_PORTS.tproxy,
   'allow-lan': false,
   'unified-delay': true,
-  'tcp-concurrent': false,
+  'tcp-concurrent': true,
   'log-level': 'info',
   'find-process-mode': 'strict',
   'bind-address': '*',

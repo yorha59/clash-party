@@ -52,6 +52,7 @@ type DefaultMihomoTunConfig = {
   'auto-route': boolean
   'auto-redirect': boolean
   'auto-detect-interface': boolean
+  'dns-mode': 'disabled' | 'native' | 'hijack'
   'dns-hijack': string[]
   'route-exclude-address': string[]
   mtu: number
@@ -63,6 +64,7 @@ export const DEFAULT_MIHOMO_TUN_CONFIG: DefaultMihomoTunConfig = {
   'auto-route': true,
   'auto-redirect': false,
   'auto-detect-interface': true,
+  'dns-mode': 'hijack',
   'dns-hijack': ['any:53'],
   'route-exclude-address': [],
   mtu: 1500
@@ -70,10 +72,10 @@ export const DEFAULT_MIHOMO_TUN_CONFIG: DefaultMihomoTunConfig = {
 
 export const DEFAULT_MIHOMO_DNS_CONFIG: IMihomoDNSConfig = {
   enable: true,
-  ipv6: false,
+  ipv6: true,
   'enhanced-mode': 'fake-ip',
   'fake-ip-range': '198.18.0.1/16',
-  'fake-ip-filter': ['*', '+.lan', '+.local', 'time.*.com', 'ntp.*.com', '+.market.xiaomi.com'],
+  'fake-ip-filter': ['+.lan', '+.local', 'time.*.com', 'ntp.*.com', '+.market.xiaomi.com'],
   'use-hosts': false,
   'use-system-hosts': false,
   'respect-rules': false,
