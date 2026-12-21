@@ -1,8 +1,8 @@
-import { Button, Card, CardBody, CardFooter, Tooltip } from '@heroui/react'
+import { Button, Card, CardBody, CardFooter } from '@heroui/react'
 import { toast } from '@renderer/components/base/toast'
 import BorderSwitch from '@renderer/components/base/border-switch'
 import { RiScan2Fill } from 'react-icons/ri'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useLocation } from 'react-router-dom'
 import { mihomoHotReloadConfig } from '@renderer/utils/ipc'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
@@ -10,21 +10,22 @@ import { useAppConfig } from '@renderer/hooks/use-app-config'
 import React from 'react'
 import { useTranslation } from 'react-i18next'
 import { DEFAULT_CONTROL_SNIFF } from '../../../../shared/appConfig'
+import SiderItem from './sider-item'
 
 interface Props {
   iconOnly?: boolean
+  expanded?: boolean
 }
 const SniffCard: React.FC<Props> = (props) => {
   const { t } = useTranslation()
   const { appConfig, patchAppConfig } = useAppConfig()
-  const { iconOnly } = props
+  const { iconOnly, expanded } = props
   const {
     sniffCardStatus = 'col-span-1',
     controlSniff = DEFAULT_CONTROL_SNIFF,
     disableAnimations = false
   } = appConfig || {}
   const location = useLocation()
-  const navigate = useNavigate()
   const match = location.pathname.includes('/sniffer')
   const {
     attributes,
@@ -48,21 +49,20 @@ const SniffCard: React.FC<Props> = (props) => {
 
   if (iconOnly) {
     return (
-      <div className={`${sniffCardStatus} flex justify-center`}>
-        <Tooltip content={t('sider.cards.sniff')} placement="right">
-          <Button
-            size="sm"
-            isIconOnly
-            color={match ? 'primary' : 'default'}
-            variant={match ? 'solid' : 'light'}
-            onPress={() => {
-              navigate('/sniffer')
-            }}
-          >
-            <RiScan2Fill className="text-[20px]" />
-          </Button>
-        </Tooltip>
-      </div>
+      <SiderItem
+        className={sniffCardStatus}
+        title={t('sider.cards.sniff')}
+        route="/sniffer"
+        icon={<RiScan2Fill className="text-[20px]" />}
+        expanded={expanded}
+      >
+        <BorderSwitch
+          aria-label={t('sider.cards.sniff')}
+          isShowBorder={match && controlSniff}
+          isSelected={controlSniff}
+          onValueChange={onChange}
+        />
+      </SiderItem>
     )
   }
 

@@ -2,7 +2,7 @@ import { readFile } from 'fs/promises'
 import { existsSync } from 'fs'
 import { controledMihomoConfigPath } from '../utils/dirs'
 import { parse, stringify } from '../utils/yaml'
-import { generateProfile } from '../core/factory'
+import { scheduleProfileRegeneration } from '../core/factory'
 import { patchMihomoConfig, startMihomoLogs } from '../core/mihomoApi'
 import { defaultControledMihomoConfig } from '../utils/template'
 import { deepMerge } from '../utils/merge'
@@ -15,6 +15,26 @@ const controledMihomoLogger = createLogger('ControledMihomo')
 
 let controledMihomoConfig: Partial<IMihomoConfig> // mihomo.yaml
 const controledMihomoWriteQueue = new WriteQueue()
+let systemDnsSync: Promise<void> = Promise.resolve()
+
+// macOS「自动设置系统 DNS」原本只在核心启停时设置/恢复。TUN 开关只热更新运行中的核心，系统 DNS 不跟随：
+// 开 TUN 后系统仍用路由器 DNS（请求绕过 TUN，拿不到 Fake IP），关 TUN 后也不恢复。
+// 单独排队执行，保证快速开关时设置与恢复的先后顺序，也不让授权弹窗卡住配置写入队列。
+function syncSystemDnsWithTun(enabled: boolean): Promise<void> {
+  systemDnsSync = systemDnsSync.then(async () => {
+    try {
+      const { setPublicDNS, recoverDNS } = await import('../core/dns')
+      if (enabled) await setPublicDNS()
+      else await recoverDNS()
+    } catch (error) {
+      controledMihomoLogger.error(
+        `Failed to ${enabled ? 'set' : 'recover'} system DNS after the TUN switch`,
+        error
+      )
+    }
+  })
+  return systemDnsSync
+}
 
 function cloneDefaultControledMihomoConfig(): Partial<IMihomoConfig> {
   return JSON.parse(JSON.stringify(defaultControledMihomoConfig)) as Partial<IMihomoConfig>
@@ -92,13 +112,17 @@ export async function getControledMihomoConfig(force = false): Promise<Partial<I
   return controledMihomoConfig
 }
 
-export async function patchControledMihomoConfig(patch: Partial<IMihomoConfig>): Promise<void> {
+export async function patchControledMihomoConfig(
+  patch: Partial<IMihomoConfig>,
+  options: { skipHotPatch?: boolean } = {}
+): Promise<void> {
   await controledMihomoWriteQueue.run(async () => {
     const appConfig = await getAppConfig()
     const {
       controlDns = DEFAULT_CONTROL_DNS,
       controlSniff = DEFAULT_CONTROL_SNIFF,
-      controlDnsBeforePause
+      controlDnsBeforePause,
+      autoSetDNS = true
     } = appConfig
     const nextConfig = JSON.parse(
       JSON.stringify(controledMihomoConfig || cloneDefaultControledMihomoConfig())
@@ -135,6 +159,8 @@ export async function patchControledMihomoConfig(patch: Partial<IMihomoConfig>):
       }
     }
 
+    const wasTunEnabled = nextConfig.tun?.enable === true
+
     if (nextPatch.hosts) {
       nextConfig.hosts = nextPatch.hosts
     }
@@ -160,21 +186,33 @@ export async function patchControledMihomoConfig(patch: Partial<IMihomoConfig>):
       nextConfig.sniffer = cloneDefaultControledMihomoConfig().sniffer
     }
 
-    await generateProfile(nextConfig)
     await atomicWriteFile(controledMihomoConfigPath(), stringify(nextConfig), { encoding: 'utf8' })
     controledMihomoConfig = nextConfig
     if (restoreDnsState) {
       await patchAppConfig({ controlDns: controlDnsBeforePause, controlDnsBeforePause: undefined })
     }
 
-    // 优先对运行中内核进行热更新，避免无意义重启
-    try {
-      await patchMihomoConfig(nextPatch)
-    } catch (error) {
-      controledMihomoLogger.warn(
-        'Hot patch /configs failed, changes will apply on next restart',
-        error
-      )
+    // 优先对运行中内核立刻进行热更新，再将完整运行配置重生成放到后台串行落盘，
+    // 避免订阅解析与 JS 覆写阻塞开关响应；若 patch 触发了重启，prepareCore 已重新生成配置。
+    let restarted = false
+    if (!options.skipHotPatch) {
+      try {
+        restarted = (await patchMihomoConfig(nextPatch)) === true
+      } catch (error) {
+        controledMihomoLogger.warn(
+          'Hot patch /configs failed, changes will apply on next restart',
+          error
+        )
+      }
+    }
+    if (!restarted) {
+      scheduleProfileRegeneration()
+    }
+
+    // 与核心启停一致：开启时按设置改为公共 DNS，关闭时总是恢复（没有改过时 recoverDNS 什么也不做）
+    const tunEnabled = nextConfig.tun?.enable === true
+    if (tunEnabled !== wasTunEnabled && (!tunEnabled || autoSetDNS)) {
+      void syncSystemDnsWithTun(tunEnabled)
     }
 
     // log-level 改变时重连日志 WebSocket，使新等级立刻生效

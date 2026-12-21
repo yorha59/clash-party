@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { toast } from '@renderer/components/base/toast'
 import { Button, Input, Select, SelectItem, Switch, Tooltip } from '@heroui/react'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
@@ -15,6 +15,7 @@ import { BiCopy, BiDownload, BiKey } from 'react-icons/bi'
 import { IoIosHelpCircle } from 'react-icons/io'
 import { platform, version } from '@renderer/utils/init'
 import { useTranslation } from 'react-i18next'
+import { DEFAULT_YAML_MAX_ALIAS_COUNT } from '../../../../shared/appConfig'
 import SettingItem from '../base/base-setting-item'
 import SettingCard from '../base/base-setting-card'
 
@@ -39,12 +40,14 @@ const MihomoConfig: React.FC = () => {
     gistAgeRecipient = '',
     gistAgeSecretKey = '',
     autoCloseConnection = true,
+    autoCloseConnectionOnlyGroup = false,
     testProfileOnStart = true,
     pauseSSID = [],
     disableDnsOnPauseSSID = false,
     delayTestUrl,
     userAgent,
     subscriptionTimeout = 30000,
+    yamlMaxAliasCount = DEFAULT_YAML_MAX_ALIAS_COUNT,
     mihomoCpuPriority = 'PRIORITY_NORMAL',
     coreStartupMode = 'log',
     proxyCols = 'auto',
@@ -52,6 +55,7 @@ const MihomoConfig: React.FC = () => {
     ssidProfileRestore = false
   } = appConfig || {}
   const [url, setUrl] = useState(delayTestUrl)
+  const [yamlMaxAliasCountInput, setYamlMaxAliasCountInput] = useState(String(yamlMaxAliasCount))
   const [pauseSSIDInput, setPauseSSIDInput] = useState(pauseSSID)
   const [ssidProfileEntriesInput, setSsidProfileEntriesInput] = useState<SsidProfileEntry[]>(() =>
     Object.entries(ssidProfileMap).map(([ssid, profileId]) => ({
@@ -66,6 +70,9 @@ const MihomoConfig: React.FC = () => {
   const setUaDebounce = debounce((v: string) => {
     patchAppConfig({ userAgent: v })
   }, 500)
+  useEffect(() => {
+    setYamlMaxAliasCountInput(String(yamlMaxAliasCount))
+  }, [yamlMaxAliasCount])
   const [isGeneratingGistAgeKey, setIsGeneratingGistAgeKey] = useState(false)
   const [isExportingGistAgeKey, setIsExportingGistAgeKey] = useState(false)
   const handleGenerateGistAgeKeyPair = async (): Promise<void> => {
@@ -126,7 +133,7 @@ const MihomoConfig: React.FC = () => {
     )
   }
   return (
-    <SettingCard>
+    <SettingCard title={t('mihomo.title')}>
       <SettingItem title={t('mihomo.userAgent')} divider>
         <Input
           size="sm"
@@ -147,7 +154,11 @@ const MihomoConfig: React.FC = () => {
             type="number"
             value={(subscriptionTimeout / 1000)?.toString()}
             onValueChange={async (v: string) => {
-              const num = parseInt(v)
+              // 清空输入框时 parseInt('') 是 NaN，NaN * 1000 仍是 NaN，
+              // 经 IPC 序列化后会以 null 落盘。onBlur 只在失焦时纠正，
+              // 中间这段时间配置里已经是坏值，所以这里直接不写。
+              const num = parseInt(v, 10)
+              if (!Number.isFinite(num)) return
               await patchAppConfig({ subscriptionTimeout: num * 1000 })
             }}
             onBlur={async (e) => {
@@ -159,6 +170,43 @@ const MihomoConfig: React.FC = () => {
           />
           <span className="text-default-500">{t('common.seconds')}</span>
         </div>
+      </SettingItem>
+      <SettingItem
+        title={t('mihomo.yamlMaxAliasCount')}
+        actions={
+          <Tooltip content={t('mihomo.yamlMaxAliasCount.tooltip')}>
+            <Button isIconOnly size="sm" variant="light">
+              <IoIosHelpCircle className="text-lg" />
+            </Button>
+          </Tooltip>
+        }
+        divider
+      >
+        <Input
+          size="sm"
+          className="w-25"
+          type="number"
+          min={-1}
+          value={yamlMaxAliasCountInput}
+          aria-label={t('mihomo.yamlMaxAliasCount')}
+          onValueChange={setYamlMaxAliasCountInput}
+          onBlur={async () => {
+            const value = yamlMaxAliasCountInput.trim()
+            const next = Number(value)
+            if (!value || !Number.isInteger(next) || next < -1) {
+              setYamlMaxAliasCountInput(String(yamlMaxAliasCount))
+              return
+            }
+            if (
+              (next === -1 || next > DEFAULT_YAML_MAX_ALIAS_COUNT) &&
+              !window.confirm(t('mihomo.yamlMaxAliasCount.warning'))
+            ) {
+              setYamlMaxAliasCountInput(String(yamlMaxAliasCount))
+              return
+            }
+            await patchAppConfig({ yamlMaxAliasCount: next })
+          }}
+        />
       </SettingItem>
       <SettingItem title={t('mihomo.delayTest.url')} divider>
         <Input
@@ -180,7 +228,9 @@ const MihomoConfig: React.FC = () => {
           value={delayTestConcurrency?.toString()}
           placeholder={t('mihomo.delayTest.concurrencyPlaceholder')}
           onValueChange={(v) => {
-            patchAppConfig({ delayTestConcurrency: parseInt(v) })
+            const num = parseInt(v, 10)
+            if (!Number.isFinite(num)) return
+            patchAppConfig({ delayTestConcurrency: num })
           }}
         />
       </SettingItem>
@@ -192,7 +242,9 @@ const MihomoConfig: React.FC = () => {
           value={delayTestTimeout?.toString()}
           placeholder={t('mihomo.delayTest.timeoutPlaceholder')}
           onValueChange={(v) => {
-            patchAppConfig({ delayTestTimeout: parseInt(v) })
+            const num = parseInt(v, 10)
+            if (!Number.isFinite(num)) return
+            patchAppConfig({ delayTestTimeout: num })
           }}
         />
       </SettingItem>
@@ -454,6 +506,26 @@ const MihomoConfig: React.FC = () => {
         />
       </SettingItem>
       <SettingItem
+        title={t('mihomo.autoCloseConnectionOnlyGroup')}
+        actions={
+          <Tooltip content={t('mihomo.autoCloseConnectionOnlyGroupTooltip')}>
+            <Button isIconOnly size="sm" variant="light">
+              <IoIosHelpCircle className="text-lg" />
+            </Button>
+          </Tooltip>
+        }
+        divider
+      >
+        <Switch
+          size="sm"
+          isDisabled={!autoCloseConnection}
+          isSelected={autoCloseConnectionOnlyGroup}
+          onValueChange={(v) => {
+            patchAppConfig({ autoCloseConnectionOnlyGroup: v })
+          }}
+        />
+      </SettingItem>
+      <SettingItem
         title={t('mihomo.testProfileOnStart')}
         actions={
           <Tooltip content={t('mihomo.testProfileOnStartTooltip')}>
@@ -473,7 +545,8 @@ const MihomoConfig: React.FC = () => {
         />
       </SettingItem>
       <SettingItem title={t('mihomo.pauseSSID.title')}>
-        {pauseSSIDInput.join('') !== pauseSSID.join('') && (
+        {(pauseSSIDInput.length !== pauseSSID.length ||
+          pauseSSIDInput.some((ssid, index) => ssid !== pauseSSID[index])) && (
           <Button
             size="sm"
             color="primary"

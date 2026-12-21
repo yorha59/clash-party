@@ -25,6 +25,7 @@ import React, {
   useDeferredValue
 } from 'react'
 import {
+  getAppConfig,
   getProfileStr,
   setRuleStr,
   getRuleStr,
@@ -32,7 +33,7 @@ import {
   getProfileConfig
 } from '@renderer/utils/ipc'
 import { useTranslation } from 'react-i18next'
-import { CORE_SCHEMA, dump, load, mergeTag } from 'js-yaml'
+import { stringify } from 'yaml'
 import { Virtuoso } from 'react-virtuoso'
 import { IoMdTrash, IoMdArrowUp, IoMdArrowDown, IoMdUndo } from 'react-icons/io'
 import { MdVerticalAlignTop, MdVerticalAlignBottom } from 'react-icons/md'
@@ -65,6 +66,8 @@ import {
   portRangeValidator,
   ipCIDRValidator
 } from '@renderer/utils/validate'
+import { parseYaml } from '../../../../shared/yaml'
+import { ruleParts as splitRuleParts } from '../../../../shared/local-rules'
 
 interface Props {
   id: string
@@ -77,10 +80,21 @@ interface RuleItem {
   proxy: string
   additionalParams?: string[]
   offset?: number
+  original?: string
 }
 
-const yamlLoadOptions = {
-  schema: CORE_SCHEMA.withTags(mergeTag)
+function applyRulePositions(base: RuleItem[], overrides: RuleItem[], append = false): RuleItem[] {
+  const positioned = [...base]
+  const unpositioned: RuleItem[] = []
+  for (const rule of overrides) {
+    if (rule.offset === undefined) {
+      unpositioned.push(rule)
+      continue
+    }
+    const offset = Math.min(rule.offset, positioned.length)
+    positioned.splice(append ? positioned.length - offset : offset, 0, rule)
+  }
+  return append ? [...positioned, ...unpositioned] : [...unpositioned, ...positioned]
 }
 
 const toStringValue = (value: unknown): string => {
@@ -534,22 +548,13 @@ const RuleListItemBase: React.FC<RuleListItemProps> = ({
   )
 }
 
-const RuleListItem = memo(RuleListItemBase, (prevProps, nextProps) => {
-  return (
-    prevProps.rule === nextProps.rule &&
-    prevProps.originalIndex === nextProps.originalIndex &&
-    prevProps.isDeleted === nextProps.isDeleted &&
-    prevProps.isPrependOrAppend === nextProps.isPrependOrAppend &&
-    prevProps.rulesLength === nextProps.rulesLength
-  )
-})
+const RuleListItem = memo(RuleListItemBase)
 
 RuleListItem.displayName = 'RuleListItem'
 
 const EditRulesModal: React.FC<Props> = (props) => {
   const { id, onClose } = props
   const [rules, setRules] = useState<RuleItem[]>([])
-  const [, setProfileContent] = useState('')
   const [newRule, setNewRule] = useState<RuleItem>({
     type: 'DOMAIN',
     payload: '',
@@ -560,9 +565,13 @@ const EditRulesModal: React.FC<Props> = (props) => {
   const [deferredSearchTerm, setDeferredSearchTerm] = useState('')
   const [proxyGroups, setProxyGroups] = useState<string[]>([])
   const [deletedRules, setDeletedRules] = useState<Set<number>>(new Set())
+  const [unmatchedDeletes, setUnmatchedDeletes] = useState<string[]>([])
   const [prependRules, setPrependRules] = useState<Set<number>>(new Set())
   const [appendRules, setAppendRules] = useState<Set<number>>(new Set())
   const [isLoading, setIsLoading] = useState(true)
+  const [isSaving, setIsSaving] = useState(false)
+  // 加载失败时不能让用户保存，否则会用空的覆写规则整文件覆盖掉已有配置
+  const [loadFailed, setLoadFailed] = useState(false)
   const { t } = useTranslation()
 
   const ruleIndexMap = useMemo(() => {
@@ -597,7 +606,7 @@ const EditRulesModal: React.FC<Props> = (props) => {
 
   // 解析规则字符串
   const parseRuleString = useCallback((ruleStr: string): RuleItem => {
-    const parts = ruleStr.split(',')
+    const parts = splitRuleParts(ruleStr)
     const firstPartIsNumber =
       !isNaN(Number(parts[0])) && parts[0].trim() !== '' && parts.length >= 3
 
@@ -614,7 +623,8 @@ const EditRulesModal: React.FC<Props> = (props) => {
         type: 'MATCH',
         payload: '',
         proxy: toStringValue(ruleParts[1]),
-        offset: offset > 0 ? offset : undefined
+        offset: firstPartIsNumber ? offset : undefined,
+        original: firstPartIsNumber ? ruleStr.slice(ruleStr.indexOf(',') + 1) : ruleStr
       }
     } else {
       const additionalParams = ruleParts.slice(3).filter((param) => param.trim() !== '') || []
@@ -623,109 +633,27 @@ const EditRulesModal: React.FC<Props> = (props) => {
         payload: toStringValue(ruleParts[1]),
         proxy: toStringValue(ruleParts[2]),
         additionalParams,
-        offset: offset > 0 ? offset : undefined
+        offset: firstPartIsNumber ? offset : undefined,
+        original: firstPartIsNumber ? ruleStr.slice(ruleStr.indexOf(',') + 1) : ruleStr
       }
     }
   }, [])
 
-  // 处理前置规则位置
-  const processRulesWithPositions = useCallback(
-    (
-      rulesToProcess: RuleItem[],
-      allRules: RuleItem[],
-      positionCalculator: (rule: RuleItem, currentRules: RuleItem[]) => number
-    ): { updatedRules: RuleItem[]; ruleIndices: Set<number> } => {
-      const updatedRules = [...allRules]
-      const ruleIndices = new Set<number>()
-
-      rulesToProcess.forEach((rule) => {
-        const targetPosition = positionCalculator(rule, updatedRules)
-        const actualPosition = Math.min(targetPosition, updatedRules.length)
-        updatedRules.splice(actualPosition, 0, rule)
-
-        const newRuleIndices = new Set<number>()
-        ruleIndices.forEach((idx) => {
-          if (idx >= actualPosition) {
-            newRuleIndices.add(idx + 1)
-          } else {
-            newRuleIndices.add(idx)
-          }
-        })
-        newRuleIndices.add(actualPosition)
-
-        ruleIndices.clear()
-        newRuleIndices.forEach((idx) => ruleIndices.add(idx))
-      })
-
-      return { updatedRules, ruleIndices }
-    },
-    []
-  )
-
-  // 处理后置规则位置
-  const processAppendRulesWithPositions = useCallback(
-    (
-      rulesToProcess: RuleItem[],
-      allRules: RuleItem[],
-      positionCalculator: (rule: RuleItem, currentRules: RuleItem[]) => number
-    ): { updatedRules: RuleItem[]; ruleIndices: Set<number> } => {
-      const updatedRules = [...allRules]
-      const ruleIndices = new Set<number>()
-
-      rulesToProcess.forEach((rule) => {
-        const targetPosition = positionCalculator(rule, updatedRules)
-        const actualPosition = Math.min(targetPosition, updatedRules.length)
-        updatedRules.splice(actualPosition, 0, rule)
-
-        const newRuleIndices = new Set<number>()
-        ruleIndices.forEach((idx) => {
-          if (idx >= actualPosition) {
-            newRuleIndices.add(idx + 1)
-          } else {
-            newRuleIndices.add(idx)
-          }
-        })
-        newRuleIndices.add(actualPosition)
-
-        ruleIndices.clear()
-        newRuleIndices.forEach((idx) => ruleIndices.add(idx))
-      })
-
-      return { updatedRules, ruleIndices }
-    },
-    []
-  )
-
   useEffect(() => {
     const loadContent = async (): Promise<void> => {
       setIsLoading(true)
+      setLoadFailed(false)
       try {
-        const content = await getProfileStr(id)
-        setProfileContent(content)
-
-        const parsed = load(content, yamlLoadOptions) as Record<string, unknown> | undefined
-        let initialRules: RuleItem[] = []
-
-        if (parsed && parsed.rules && Array.isArray(parsed.rules)) {
-          initialRules = parsed.rules.map((rule: string) => {
-            const parts = rule.split(',')
-            if (parts[0] === 'MATCH') {
-              return {
-                type: 'MATCH',
-                payload: '',
-                proxy: toStringValue(parts[1])
-              }
-            } else {
-              const additionalParams = parts.slice(3).filter((param) => param.trim() !== '') || []
-              return {
-                type: toStringValue(parts[0]),
-                payload: toStringValue(parts[1]),
-                proxy: toStringValue(parts[2]),
-                additionalParams
-              }
-            }
-          })
-        }
+        const [content, ruleContent, { yamlMaxAliasCount }] = await Promise.all([
+          getProfileStr(id),
+          getRuleStr(id),
+          getAppConfig()
+        ])
+        const parsed = parseYaml(content, { maxAliasCount: yamlMaxAliasCount }) as
+          Record<string, unknown> | undefined
+        const initialRules = Array.isArray(parsed?.rules)
+          ? parsed.rules.map((rule) => parseRuleString(Array.isArray(rule) ? rule.join(',') : rule))
+          : []
 
         if (parsed) {
           const groups: string[] = []
@@ -754,107 +682,71 @@ const EditRulesModal: React.FC<Props> = (props) => {
           setProxyGroups([...new Set(groups)])
         }
 
-        try {
-          const ruleContent = await getRuleStr(id)
-          const ruleData = load(ruleContent, yamlLoadOptions) as {
+        {
+          const ruleData = parseYaml(ruleContent, { maxAliasCount: yamlMaxAliasCount }) as {
             prepend?: string[]
             append?: string[]
             delete?: string[]
+          } | null
+          if (
+            ruleData != null &&
+            (typeof ruleData !== 'object' ||
+              Array.isArray(ruleData) ||
+              [ruleData.prepend, ruleData.append, ruleData.delete].some(
+                (rules) =>
+                  rules !== undefined &&
+                  (!Array.isArray(rules) || rules.some((rule) => typeof rule !== 'string'))
+              ))
+          ) {
+            throw new Error(t('profiles.editRules.invalidRulesFile'))
           }
 
           if (ruleData) {
-            let allRules = [...initialRules]
-            const newPrependRules = new Set<number>()
-            const newAppendRules = new Set<number>()
+            const prepended = (ruleData.prepend ?? []).map(parseRuleString)
+            const appended = (ruleData.append ?? []).map(parseRuleString)
+            const allRules = applyRulePositions(
+              applyRulePositions(initialRules, prepended),
+              appended,
+              true
+            )
+            const positions = new Map(allRules.map((rule, index) => [rule, index]))
             const newDeletedRules = new Set<number>()
-
-            if (ruleData.prepend && Array.isArray(ruleData.prepend)) {
-              const prependRuleItems: RuleItem[] = []
-              ruleData.prepend.forEach((ruleStr: string) => {
-                prependRuleItems.push(parseRuleString(ruleStr))
-              })
-
-              const { updatedRules, ruleIndices } = processRulesWithPositions(
-                prependRuleItems,
-                allRules,
-                (rule, currentRules) => {
-                  if (rule.offset !== undefined && rule.offset < currentRules.length) {
-                    return rule.offset
-                  }
-                  return 0
-                }
-              )
-
-              allRules = updatedRules
-              ruleIndices.forEach((index) => newPrependRules.add(index))
-            }
-
-            if (ruleData.append && Array.isArray(ruleData.append)) {
-              const appendRuleItems: RuleItem[] = []
-              ruleData.append.forEach((ruleStr: string) => {
-                appendRuleItems.push(parseRuleString(ruleStr))
-              })
-
-              const { updatedRules, ruleIndices } = processAppendRulesWithPositions(
-                appendRuleItems,
-                allRules,
-                (rule, currentRules) => {
-                  if (rule.offset !== undefined) {
-                    return Math.max(0, currentRules.length - rule.offset)
-                  }
-                  return currentRules.length
-                }
-              )
-
-              allRules = updatedRules
-              ruleIndices.forEach((index) => newAppendRules.add(index))
-            }
+            const unmatched: string[] = []
 
             if (ruleData.delete && Array.isArray(ruleData.delete)) {
-              const deleteRules = ruleData.delete.map((ruleStr: string) => {
-                return parseRuleString(ruleStr)
+              const deleted = new Set(ruleData.delete)
+              allRules.forEach((rule, index) => {
+                if (rule.original && deleted.has(rule.original)) newDeletedRules.add(index)
               })
-
-              deleteRules.forEach((deleteRule) => {
-                const matchedIndex = allRules.findIndex(
-                  (rule) =>
-                    rule.type === deleteRule.type &&
-                    rule.payload === deleteRule.payload &&
-                    rule.proxy === deleteRule.proxy &&
-                    JSON.stringify(rule.additionalParams || []) ===
-                      JSON.stringify(deleteRule.additionalParams || [])
-                )
-
-                if (matchedIndex !== -1) {
-                  newDeletedRules.add(matchedIndex)
-                }
-              })
+              const matched = new Set(
+                Array.from(newDeletedRules, (index) => allRules[index].original)
+              )
+              unmatched.push(...ruleData.delete.filter((rule) => !matched.has(rule)))
             }
 
-            setPrependRules(newPrependRules)
-            setAppendRules(newAppendRules)
+            setPrependRules(new Set(prepended.map((rule) => positions.get(rule) as number)))
+            setAppendRules(new Set(appended.map((rule) => positions.get(rule) as number)))
             setDeletedRules(newDeletedRules)
+            setUnmatchedDeletes(unmatched)
             setRules(allRules)
           } else {
             setRules(initialRules)
             setPrependRules(new Set())
             setAppendRules(new Set())
             setDeletedRules(new Set())
+            setUnmatchedDeletes([])
           }
-        } catch {
-          setRules(initialRules)
-          setPrependRules(new Set())
-          setAppendRules(new Set())
-          setDeletedRules(new Set())
         }
-      } catch {
-        // ignore
+      } catch (e) {
+        // 解析配置文件失败：必须让用户看到并禁止保存，不能静默当成“没有规则”
+        setLoadFailed(true)
+        toast.error(String(e))
       } finally {
         setIsLoading(false)
       }
     }
     loadContent()
-  }, [id, parseRuleString, processRulesWithPositions, processAppendRulesWithPositions])
+  }, [id, parseRuleString, t])
 
   const validateRulePayload = useCallback((ruleType: string, payload: string): boolean => {
     if (ruleType === 'MATCH') {
@@ -878,6 +770,9 @@ const EditRulesModal: React.FC<Props> = (props) => {
   }, [newRule.type, newRule.payload, validateRulePayload])
 
   const handleSave = useCallback(async (): Promise<void> => {
+    // 规则尚未加载完或加载失败时，内存里的规则是空的，保存会把已有覆写清空
+    if (isLoading || loadFailed || isSaving) return
+    setIsSaving(true)
     try {
       // 保存规则到文件
       const prependRuleStrings = Array.from(prependRules)
@@ -895,24 +790,18 @@ const EditRulesModal: React.FC<Props> = (props) => {
         )
         .map((index) => {
           const rule = rules[index]
-          const parts = [rule.type]
-          if (rule.payload) parts.push(rule.payload)
-          if (rule.proxy) parts.push(rule.proxy)
-          if (rule.additionalParams && rule.additionalParams.length > 0) {
-            parts.push(...rule.additionalParams)
-          }
-          return parts.join(',')
+          return rule.original ?? convertRuleToString(rule)
         })
 
       // 创建规则数据对象
       const ruleData = {
         prepend: prependRuleStrings,
         append: appendRuleStrings,
-        delete: deletedRuleStrings
+        delete: [...new Set([...unmatchedDeletes, ...deletedRuleStrings])]
       }
 
       // 保存到 YAML 文件
-      const ruleYaml = dump(ruleData)
+      const ruleYaml = stringify(ruleData)
       await setRuleStr(id, ruleYaml)
 
       const profileConfig = await getProfileConfig()
@@ -925,8 +814,22 @@ const EditRulesModal: React.FC<Props> = (props) => {
       toast.error(
         t('profiles.editRules.saveError') + ': ' + (e instanceof Error ? e.message : String(e))
       )
+    } finally {
+      setIsSaving(false)
     }
-  }, [prependRules, deletedRules, rules, appendRules, id, onClose, t])
+  }, [
+    prependRules,
+    deletedRules,
+    rules,
+    appendRules,
+    id,
+    onClose,
+    t,
+    isLoading,
+    loadFailed,
+    isSaving,
+    unmatchedDeletes
+  ])
 
   const handleRuleTypeChange = (selected: string): void => {
     const noResolveSupported = isRuleSupportsNoResolve(selected)
@@ -1208,11 +1111,8 @@ const EditRulesModal: React.FC<Props> = (props) => {
       parts.push(...rule.additionalParams)
     }
 
-    if (rule.offset !== undefined && rule.offset > 0) {
-      parts.unshift(rule.offset.toString())
-    }
-
-    return parts.join(',')
+    const value = rule.original ?? parts.join(',')
+    return rule.offset === undefined ? value : `${rule.offset},${value}`
   }
 
   return (
@@ -1412,7 +1312,13 @@ const EditRulesModal: React.FC<Props> = (props) => {
           >
             {t('common.cancel')}
           </Button>
-          <Button size="sm" color="primary" onPress={handleSave}>
+          <Button
+            size="sm"
+            color="primary"
+            isLoading={isSaving}
+            isDisabled={isLoading || loadFailed}
+            onPress={handleSave}
+          >
             {t('common.save')}
           </Button>
         </ModalFooter>

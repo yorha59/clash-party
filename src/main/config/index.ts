@@ -1,4 +1,4 @@
-export { getAppConfig, patchAppConfig } from './app'
+export { getAppConfig, patchAppConfig, subscribeAppConfig, syncAppConfigAfterApply } from './app'
 export { getControledMihomoConfig, patchControledMihomoConfig } from './controledMihomo'
 export {
   getProfile,
@@ -12,7 +12,9 @@ export {
   removeProfileItem,
   createProfile,
   getProfileStr,
+  getProfileImportInfo,
   setProfileStr,
+  saveProfileStr,
   changeCurrentProfile,
   updateProfileItem,
   convertMrsRuleset

@@ -1,6 +1,6 @@
 import { join } from 'path'
 import { readFileSync } from 'fs'
-import { BrowserWindow, Menu, screen, shell, type IpcMainEvent } from 'electron'
+import { app, BrowserWindow, Menu, powerMonitor, screen, shell, type IpcMainEvent } from 'electron'
 import { is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import { getAppConfig } from './config'
@@ -9,6 +9,7 @@ import { hideDockIcon, showDockIcon } from './resolve/tray'
 import { dataDir } from './utils/dirs'
 import { mainWindowLogger } from './utils/logger'
 import { atomicWriteFileSync } from './utils/safeFile'
+import { isHttpUrl } from './utils/url'
 
 interface WindowState {
   width: number
@@ -68,7 +69,9 @@ function updateWindowState(window: BrowserWindow, trackBounds = true): void {
       windowState.x = bounds.x
       windowState.y = bounds.y
     }
-    windowState.isMaximized = window.isMaximized()
+    if (!window.isMinimized()) {
+      windowState.isMaximized = window.isMaximized()
+    }
   } catch {
     // 窗口销毁中
   }
@@ -88,16 +91,45 @@ function saveWindowState(window: BrowserWindow): void {
   persistWindowState()
 }
 
+function isBoundsVisibleOnAnyDisplay(bounds: {
+  x: number
+  y: number
+  width: number
+  height: number
+}): boolean {
+  if (bounds.width <= 0 || bounds.height <= 0) return true
+  const displays = screen.getAllDisplays()
+  // 远程桌面/显示器切换瞬间可能短暂返回空列表，此时不误重置窗口位置
+  if (displays.length === 0) return true
+  const minVisibleWidth = Math.min(bounds.width, 100)
+  const minVisibleHeight = Math.min(bounds.height, 40)
+  return displays.some((d) => {
+    const area = d.workArea ?? d.bounds
+    const overlapX =
+      Math.min(bounds.x + bounds.width, area.x + area.width) - Math.max(bounds.x, area.x)
+    const overlapY =
+      Math.min(bounds.y + bounds.height, area.y + area.height) - Math.max(bounds.y, area.y)
+    return overlapX >= minVisibleWidth && overlapY >= minVisibleHeight
+  })
+}
+
 function ensureVisibleOnScreen(state: WindowState): WindowState {
   const { x, y } = state
   if (x === undefined || y === undefined) return state
-  const visible = screen.getAllDisplays().some((d) => {
-    const b = d.bounds
-    return x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height
-  })
-  if (visible) return state
+  if (isBoundsVisibleOnAnyDisplay({ x, y, width: state.width, height: state.height })) return state
   // 屏外：丢坐标居中，留尺寸/最大化。
   return { width: state.width, height: state.height, isMaximized: state.isMaximized }
+}
+
+function ensureLiveWindowVisible(window: BrowserWindow): void {
+  if (window.isDestroyed() || !isNormalWindow(window)) return
+  try {
+    if (!isBoundsVisibleOnAnyDisplay(window.getContentBounds())) {
+      window.center()
+    }
+  } catch {
+    // 窗口销毁中
+  }
 }
 
 export let mainWindow: BrowserWindow | null = null
@@ -107,7 +139,10 @@ let initialRendererReady = false
 
 // 窗口在 renderer 首屏内容（路由 + 侧边栏）就绪后再显示，避免 lazy chunk 未加载完就展示空白主区。
 function waitForInitialContent(window: BrowserWindow): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>()
+  let resolvePromise!: () => void
+  const promise = new Promise<void>((resolve) => {
+    resolvePromise = resolve
+  })
   const { webContents } = window
   let finished = false
   const finish = (): void => {
@@ -116,7 +151,7 @@ function waitForInitialContent(window: BrowserWindow): Promise<void> {
     clearTimeout(timeout)
     webContents.off('ipc-message', onIpcMessage)
     window.off('closed', onClosed)
-    resolve()
+    resolvePromise()
   }
   const onIpcMessage = (_event: IpcMainEvent, channel: string): void => {
     if (channel === 'rendererFirstContentReady') finish()
@@ -133,11 +168,128 @@ function waitForInitialContent(window: BrowserWindow): Promise<void> {
 const MAIN_WINDOW_CRASH_WINDOW = 60 * 1000
 const MAIN_WINDOW_MAX_CRASH_RECOVERIES = 3
 let mainWindowCrashTimestamps: number[] = []
+let surfaceMonitorsRegistered = false
+let needsRecreateOnShow = false
+let needsInvalidateOnShow = false
+let surfaceRecreateTimestamps: number[] = []
 type AutoQuitWithoutCoreMode = NonNullable<IAppConfig['autoQuitWithoutCoreMode']>
 
+function canRecreateStaleSurface(): boolean {
+  const now = Date.now()
+  surfaceRecreateTimestamps = surfaceRecreateTimestamps.filter(
+    (timestamp) => now - timestamp < MAIN_WINDOW_CRASH_WINDOW
+  )
+  if (surfaceRecreateTimestamps.length >= MAIN_WINDOW_MAX_CRASH_RECOVERIES) {
+    return false
+  }
+  surfaceRecreateTimestamps.push(now)
+  return true
+}
+
+// 远程桌面/虚拟显示器切换或 GPU 进程重启时，隐藏态 BrowserWindow 的合成表面可能失效但
+// render-process-gone 不会触发；此处仅记脏标记，留到下次真正打开窗口时再处理。
+function handleSurfaceTransition(reason: string, recreateWhenHidden: boolean): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+
+  if (!mainWindow.isVisible() || mainWindow.isMinimized()) {
+    if (recreateWhenHidden) {
+      needsRecreateOnShow = true
+    } else {
+      needsInvalidateOnShow = true
+    }
+    return
+  }
+
+  ensureLiveWindowVisible(mainWindow)
+  try {
+    mainWindow.webContents.invalidate()
+  } catch (error) {
+    void mainWindowLogger.warn(`Failed to invalidate window surface after ${reason}`, error)
+  }
+}
+
+function ensureSurfaceTransitionMonitors(): void {
+  if (surfaceMonitorsRegistered) return
+  surfaceMonitorsRegistered = true
+
+  app?.on?.('child-process-gone', (_event, details) => {
+    if (details.type !== 'GPU') return
+    void mainWindowLogger.warn('GPU process gone', details.reason)
+    handleSurfaceTransition('gpu-gone', true)
+  })
+
+  const recreateOnDisplayChange = process.platform === 'win32'
+  screen?.on?.('display-added', () =>
+    handleSurfaceTransition('display-added', recreateOnDisplayChange)
+  )
+  screen?.on?.('display-removed', () =>
+    handleSurfaceTransition('display-removed', recreateOnDisplayChange)
+  )
+  screen?.on?.('display-metrics-changed', (_event, _display, changedMetrics) => {
+    const hasGeometryOrScaleChange =
+      changedMetrics.includes('bounds') || changedMetrics.includes('scaleFactor')
+    if (!hasGeometryOrScaleChange && !changedMetrics.includes('workArea')) {
+      return
+    }
+    handleSurfaceTransition(
+      'display-metrics-changed',
+      recreateOnDisplayChange && hasGeometryOrScaleChange
+    )
+  })
+
+  if (process.platform === 'win32') {
+    powerMonitor?.on?.('unlock-screen', () => handleSurfaceTransition('unlock-screen', false))
+    powerMonitor?.on?.('resume', () => handleSurfaceTransition('resume', false))
+  }
+}
+
+function flushPendingInvalidate(window: BrowserWindow): void {
+  if (!needsInvalidateOnShow && !needsRecreateOnShow) return
+  needsRecreateOnShow = false
+  needsInvalidateOnShow = false
+  try {
+    window.webContents.invalidate()
+  } catch {
+    // 窗口销毁中
+  }
+}
+
+function revealMainWindow(window: BrowserWindow): void {
+  if (window.isDestroyed()) return
+  if (window.isMinimized()) {
+    window.restore()
+  }
+  ensureLiveWindowVisible(window)
+  window.show()
+  window.focusOnWebView()
+  flushPendingInvalidate(window)
+}
+
+function recreateStaleMainWindow(staleWindow: BrowserWindow, restoreMaximized: boolean): void {
+  if (mainWindow !== staleWindow || staleWindow.isDestroyed()) return
+  persistWindowState()
+  void mainWindowLogger.info(
+    'Main window surface marked stale after display or GPU transition, recreating before show'
+  )
+  mainWindow = null
+  staleWindow.destroy()
+
+  void createWindow()
+    .then(() => {
+      clearQuitTimeout()
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (restoreMaximized && !mainWindow.isMaximized()) {
+          mainWindow.maximize()
+        }
+        revealMainWindow(mainWindow)
+      }
+    })
+    .catch((error) => mainWindowLogger.error('Failed to show main window', error))
+}
+
 export async function createWindow(): Promise<void> {
-  if (mainWindow && !mainWindow.isDestroyed()) return
   if (createWindowPromise) return createWindowPromise
+  if (mainWindow && !mainWindow.isDestroyed()) return
 
   createWindowPromise = createWindowWithRecovery().finally(() => {
     createWindowPromise = null
@@ -180,6 +332,10 @@ async function createWindowInternal(): Promise<void> {
     autoQuitWithoutCoreDelay = 60,
     autoQuitWithoutCoreMode = 'core'
   } = await getAppConfig()
+
+  ensureSurfaceTransitionMonitors()
+  needsRecreateOnShow = false
+  needsInvalidateOnShow = false
 
   windowState = ensureVisibleOnScreen(loadWindowState())
   const savedState = windowState
@@ -295,8 +451,42 @@ function setupWindowEvents(window: BrowserWindow): void {
     mainWindowLogger.error('Main window unresponsive').catch(() => {})
   })
 
+  // Win32 WM_DISPLAYCHANGE (0x007E)：即使远程桌面与本机分辨率/DPI 完全一致也能捕获显示适配器切换
+  if (process.platform === 'win32' && typeof window.hookWindowMessage === 'function') {
+    try {
+      window.hookWindowMessage(0x007e, () => {
+        if (mainWindow !== window || window.isDestroyed()) return
+        if (!window.isVisible() || window.isMinimized()) {
+          handleSurfaceTransition('wm-displaychange', true)
+          return
+        }
+        // 可见态延迟退出 PreHandleMSG，避免在 WndProc 内同步读取旧显示器几何或重入 SetWindowPos
+        setImmediate(() => {
+          if (mainWindow === window && !window.isDestroyed()) {
+            handleSurfaceTransition('wm-displaychange', true)
+          }
+        })
+      })
+    } catch {
+      // ignore if unsupported
+    }
+  }
+
   window.on('show', () => {
     showDockIcon()
+    flushPendingInvalidate(window)
+  })
+
+  window.on('restore', () => {
+    if (mainWindow === window && needsRecreateOnShow && canRecreateStaleSurface()) {
+      needsRecreateOnShow = false
+      needsInvalidateOnShow = false
+      const restoreMaximized = window.isMaximized() || windowState.isMaximized === true
+      setImmediate(() => recreateStaleMainWindow(window, restoreMaximized))
+      return
+    }
+    ensureLiveWindowVisible(window)
+    flushPendingInvalidate(window)
   })
 
   window.on('close', async (event) => {
@@ -311,6 +501,11 @@ function setupWindowEvents(window: BrowserWindow): void {
       autoQuitWithoutCoreMode = 'core',
       useDockIcon = true
     } = await getAppConfig()
+
+    // 读配置是异步的，这期间窗口可能已被再次显示或销毁重建，不能再影响新窗口或隐藏 Dock 图标
+    if (mainWindow !== window || window.isDestroyed() || window.isVisible()) {
+      return
+    }
 
     if (!useDockIcon) {
       hideDockIcon()
@@ -334,7 +529,9 @@ function setupWindowEvents(window: BrowserWindow): void {
   window.on('unmaximize', () => updateWindowState(window, false))
 
   window.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+    if (isHttpUrl(details.url)) {
+      void shell.openExternal(details.url)
+    }
     return { action: 'deny' }
   })
 }
@@ -373,7 +570,7 @@ export function triggerMainWindow(force?: boolean): void {
   getAppConfig()
     .then(({ triggerMainWindowBehavior = 'toggle' }) => {
       if (force === true || triggerMainWindowBehavior === 'toggle') {
-        if (mainWindow?.isVisible()) {
+        if (mainWindow?.isVisible() && !mainWindow.isMinimized()) {
           closeMainWindow()
         } else {
           showMainWindow()
@@ -388,22 +585,48 @@ export function triggerMainWindow(force?: boolean): void {
 export function showMainWindow(): void {
   clearQuitTimeout()
 
+  if (createWindowPromise) {
+    void createWindowPromise
+      .then(() => {
+        clearQuitTimeout()
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          revealMainWindow(mainWindow)
+        }
+      })
+      .catch((error) => mainWindowLogger.error('Failed to show main window', error))
+    return
+  }
+
   if (mainWindow && !mainWindow.isDestroyed()) {
-    clearQuitTimeout()
+    const isHiddenOrMinimized = !mainWindow.isVisible() || mainWindow.isMinimized()
+    if (needsRecreateOnShow && isHiddenOrMinimized && canRecreateStaleSurface()) {
+      needsRecreateOnShow = false
+      needsInvalidateOnShow = false
+      recreateStaleMainWindow(mainWindow, windowState.isMaximized === true)
+      return
+    }
+
+    if (needsRecreateOnShow) {
+      needsRecreateOnShow = false
+      needsInvalidateOnShow = true
+    }
     // 兜底：renderer 已崩溃但 render-process-gone 尚未触发时，先 reload 再显示，避免白屏
     if (mainWindow.webContents.isCrashed()) {
       mainWindow.webContents.reload()
     }
-    mainWindow.show()
-    mainWindow.focusOnWebView()
+    revealMainWindow(mainWindow)
     return
   }
 
-  void createWindow().then(() => {
-    clearQuitTimeout()
-    mainWindow?.show()
-    mainWindow?.focusOnWebView()
-  })
+  // createWindow 重试耗尽后会 throw，缺 catch 会变成主进程未捕获异常弹窗。
+  void createWindow()
+    .then(() => {
+      clearQuitTimeout()
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        revealMainWindow(mainWindow)
+      }
+    })
+    .catch((error) => mainWindowLogger.error('Failed to show main window', error))
 }
 
 export function closeMainWindow(): void {

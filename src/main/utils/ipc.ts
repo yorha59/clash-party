@@ -3,6 +3,7 @@ import v8 from 'v8'
 import { readFile } from 'fs/promises'
 import { app, ipcMain } from 'electron'
 import i18next from 'i18next'
+import type { McpAgent } from '../../shared/mcp-agents'
 import {
   mihomoChangeProxy,
   mihomoCloseAllConnections,
@@ -40,9 +41,10 @@ import {
   removeProfileItem,
   changeCurrentProfile,
   getProfileStr,
+  getProfileImportInfo,
   getFileStr,
   setFileStr,
-  setProfileStr,
+  saveProfileStr,
   updateProfileItem,
   setProfileConfig,
   getOverrideConfig,
@@ -65,18 +67,24 @@ import {
   subStorePort
 } from '../resolve/server'
 import {
+  shouldUseSubStoreNativeView,
+  showSubStoreView,
+  hideSubStoreView
+} from '../resolve/substoreView'
+import {
   quitWithoutCore,
   restartCore,
-  checkTunPermissions,
   grantTunPermissions,
-  manualGrantCorePermition,
   checkAdminPrivileges,
   restartAsAdmin,
   checkMihomoCorePermissions,
   requestTunPermissions,
   checkHighPrivilegeCore,
   showTunPermissionDialog,
-  showErrorDialog
+  showErrorDialog,
+  getTunElevationStatus,
+  uninstallTunService,
+  submitSudoPassword
 } from '../core/manager'
 import { triggerSysProxy } from '../sys/sysproxy'
 import { checkUpdate, downloadAndInstallUpdate } from '../resolve/autoUpdater'
@@ -91,6 +99,8 @@ import {
   setupFirewall
 } from '../sys/misc'
 import { getRuntimeConfig, getRuntimeConfigStr } from '../core/factory'
+import { setControlDns, takeDnsOverrideAutoDisabledNotice } from '../core/dnsOverrideGuard'
+import { getSmartModelStatus, downloadSmartModel } from '../core/smartModel'
 import {
   listWebdavBackups,
   webdavBackup,
@@ -104,6 +114,7 @@ import { getInterfaces } from '../sys/interface'
 import {
   closeTrayIcon,
   copyEnv,
+  getTrayTrafficStyle,
   showTrayIcon,
   updateTrayIcon,
   updateTrayIconImmediate
@@ -121,7 +132,12 @@ import {
 import { subStoreCollections, subStoreSubs } from '../core/subStoreApi'
 import { exportGistAgeSecretKey, generateGistAgeKeyPair, getGistUrl } from '../resolve/gistApi'
 import { startMonitor } from '../resolve/trafficMonitor'
-import { closeFloatingWindow, showContextMenu, showFloatingWindow } from '../resolve/floatingWindow'
+import {
+  closeFloatingWindow,
+  recreateFloatingWindow,
+  showContextMenu,
+  showFloatingWindow
+} from '../resolve/floatingWindow'
 import { addProfileUpdater, removeProfileUpdater } from '../core/profileUpdater'
 import {
   previewPlugin,
@@ -132,10 +148,33 @@ import {
   patchPluginItem
 } from '../resolve/plugin'
 import { getPluginConfig } from '../config/plugin'
+import {
+  clearTrafficUsage,
+  importTrafficUsage,
+  queryTrafficUsageBreakdown,
+  queryTrafficUsageOverview
+} from '../traffic/database'
+import {
+  getLocalConfig,
+  getLocalNode,
+  createLocalNodes,
+  saveLocalNode,
+  removeLocalNode,
+  getLocalProxyGroup,
+  getLocalRulesEditor,
+  saveLocalRules,
+  saveLocalRuleProvider,
+  createLocalProxyGroup,
+  saveLocalProxyGroup,
+  removeLocalProxyGroup,
+  reorderLocalProxyGroups,
+  saveLocalProvider,
+  previewLocalConfig,
+  exportLocalConfig
+} from '../local/service'
 import { getImageDataURL } from './image'
 import { get as httpGet } from './chromeRequest'
-import { getIconDataURL } from './icon'
-import { getAppName } from './appName'
+import { getAppInfo } from './app-info'
 import { logDir, rulePath } from './dirs'
 import { installMihomoCore, getGitHubTags, clearVersionCache } from './github'
 import { atomicWriteFile } from './safeFile'
@@ -187,10 +226,17 @@ async function clearMihomoVersionCache(): Promise<void> {
 }
 
 async function getRuleStr(id: string): Promise<string> {
-  return await readFile(rulePath(id), 'utf-8')
+  if (typeof id !== 'string' || !/^[\w-]+$/.test(id)) throw new Error('Invalid profile ID')
+  try {
+    return await readFile(rulePath(id), 'utf-8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return ''
+    throw error
+  }
 }
 
 async function setRuleStr(id: string, str: string): Promise<void> {
+  if (typeof id !== 'string' || !/^[\w-]+$/.test(id)) throw new Error('Invalid profile ID')
   await atomicWriteFile(rulePath(id), str, { encoding: 'utf8' })
 }
 
@@ -236,6 +282,10 @@ const asyncHandlers: Record<string, AsyncFn> = {
   mihomoCloseAllConnections,
   mihomoRules,
   mihomoRulesDisable,
+  queryTrafficUsageOverview,
+  queryTrafficUsageBreakdown,
+  importTrafficUsage,
+  clearTrafficUsage,
   mihomoProxies,
   mihomoGroups,
   mihomoProxyProviders,
@@ -259,15 +309,20 @@ const asyncHandlers: Record<string, AsyncFn> = {
   // Config
   getAppConfig,
   patchAppConfig,
+  importMcpAgent: async (agent: McpAgent) => (await import('../mcp/agents')).importMcpAgent(agent),
   getControledMihomoConfig,
   patchControledMihomoConfig,
+  setControlDns,
+  takeDnsOverrideAutoDisabledNotice,
   // Profile
   getProfileConfig,
   setProfileConfig,
   getCurrentProfileItem,
   getProfileItem,
   getProfileStr,
-  setProfileStr,
+  getProfileImportInfo,
+  // 渲染进程的写入都是用户手动改的内容，写入前先校验
+  setProfileStr: saveProfileStr,
   addProfileItem,
   removeProfileItem,
   updateProfileItem,
@@ -292,17 +347,33 @@ const asyncHandlers: Record<string, AsyncFn> = {
   getSmartOverrideContent,
   getRuleStr,
   setRuleStr,
+  getLocalConfig,
+  getLocalNode,
+  createLocalNodes,
+  saveLocalNode,
+  removeLocalNode,
+  getLocalProxyGroup,
+  getLocalRulesEditor,
+  saveLocalRules,
+  saveLocalRuleProvider,
+  createLocalProxyGroup,
+  saveLocalProxyGroup,
+  removeLocalProxyGroup,
+  reorderLocalProxyGroups,
+  saveLocalProvider,
+  previewLocalConfig,
+  exportLocalConfig,
   readTextFile,
   // Core
   restartCore,
+  getSmartModelStatus,
+  downloadSmartModel,
   mihomoHotReloadConfig,
   startMonitor,
   quitWithoutCore,
   // System
   triggerSysProxy,
-  checkTunPermissions,
   grantTunPermissions,
-  manualGrantCorePermition,
   checkAdminPrivileges,
   restartAsAdmin,
   checkMihomoCorePermissions,
@@ -310,6 +381,8 @@ const asyncHandlers: Record<string, AsyncFn> = {
   checkHighPrivilegeCore,
   showTunPermissionDialog,
   showErrorDialog,
+  getTunElevationStatus,
+  uninstallTunService,
   openUWPTool,
   setupFirewall,
   copyEnv,
@@ -336,6 +409,8 @@ const asyncHandlers: Record<string, AsyncFn> = {
   downloadSubStore,
   subStoreSubs,
   subStoreCollections,
+  shouldUseSubStoreNativeView,
+  showSubStoreView,
   // Theme
   resolveThemes,
   fetchThemes,
@@ -347,9 +422,11 @@ const asyncHandlers: Record<string, AsyncFn> = {
   showTrayIcon,
   closeTrayIcon,
   updateTrayIcon,
+  getTrayTrafficStyle,
   // Floating Window
   showFloatingWindow,
   closeFloatingWindow,
+  recreateFloatingWindow,
   showContextMenu,
   // Plugin
   getPluginConfig,
@@ -367,8 +444,7 @@ const asyncHandlers: Record<string, AsyncFn> = {
   measureLatency,
   getImageDataURL,
   readImageFileDataURL,
-  getIconDataURL,
-  getAppName,
+  getAppInfo,
   changeLanguage,
   setTitleBarOverlay,
   registerShortcut
@@ -376,6 +452,7 @@ const asyncHandlers: Record<string, AsyncFn> = {
 
 const syncHandlers: Record<string, SyncFn> = {
   resetAppConfig,
+  submitSudoPassword,
   getFilePath,
   openFile,
   getInterfaces,
@@ -384,6 +461,7 @@ const syncHandlers: Record<string, SyncFn> = {
   platform: () => process.platform,
   subStorePort: () => subStorePort,
   subStoreFrontendPort: () => subStoreFrontendPort,
+  hideSubStoreView,
   updateTrayIconImmediate,
   showMainWindow,
   closeMainWindow,

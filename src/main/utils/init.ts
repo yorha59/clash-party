@@ -12,6 +12,7 @@ import {
   subStoreFrontendPort
 } from '../resolve/server'
 import { triggerSysProxy } from '../sys/sysproxy'
+import { cleanupLegacyAutoRun } from '../sys/autoRun'
 import {
   getAppConfig,
   getControledMihomoConfig,
@@ -19,6 +20,7 @@ import {
   patchControledMihomoConfig
 } from '../config'
 import { startSSIDCheck } from '../sys/ssid'
+import { initResumeRecovery } from '../sys/resume'
 import i18next, { resources } from '../../shared/i18n'
 import {
   DEFAULT_MIHOMO_LAN_ALLOWED_IPS,
@@ -65,17 +67,32 @@ interface SubStoreServicePorts {
   frontendPort?: number
 }
 
-export function safeShowErrorBox(titleKey: string, message: string): void {
-  let title: string
+function errorTitle(titleKey: string): string {
   try {
-    title = i18next.t(titleKey)
+    const title = i18next.t(titleKey)
     if (!title || title === titleKey) throw new Error('Translation not ready')
+    return title
   } catch {
     const isZh = app.getLocale().startsWith('zh')
     const lang = isZh ? resources['zh-CN'].translation : resources['en-US'].translation
-    title = lang[titleKey] || (isZh ? '错误' : 'Error')
+    return lang[titleKey] || (isZh ? '错误' : 'Error')
   }
-  dialog.showErrorBox(title, message)
+}
+
+// 同步模态框，打开期间主进程停住。只用于弹完就退出的致命错误，或 app ready 之前
+export function safeShowErrorBox(titleKey: string, message: string): void {
+  dialog.showErrorBox(errorTitle(titleKey), message)
+}
+
+// 应用运行中的错误提示。showErrorBox 会卡住主进程：窗口不再重绘（切回去只剩黑框，#1339），
+// 内核输出也没人读。app ready 之前 showMessageBox 不可用，只能退回 showErrorBox
+export function showErrorBoxAsync(titleKey: string, message: string): void {
+  if (!app.isReady()) {
+    safeShowErrorBox(titleKey, message)
+    return
+  }
+  const title = errorTitle(titleKey)
+  dialog.showMessageBox({ type: 'error', title, message: title, detail: message }).catch(() => {})
 }
 
 async function fixDataDirPermissions(): Promise<void> {
@@ -145,6 +162,7 @@ async function initConfig(): Promise<void> {
       content: defaultControledMihomoConfig,
       name: 'mihomo config'
     }
+    // Local profiles are stored as regular Mihomo YAML under profiles/.
   ]
 
   await Promise.all(
@@ -222,7 +240,13 @@ async function initFiles(): Promise<void> {
             await initLogger.warn(`Skipping ${file}: file is in use or permission denied`)
             return
           }
-          throw error
+          // ENOENT 不代表源文件不存在（入口已检查过），而是 cp() 内部先 stat 再 unlink/chmod 时
+          // 目标被别人换掉了——内核的 geo 自动更新、杀毒软件、另一个实例都会碰 work 目录。
+          // 直接抛出会让 geoip.dat 这类关键文件把整个 initFiles 拖垮，重试一次即可。
+          if (code !== 'ENOENT') throw error
+          await initLogger.warn(`Retrying ${file}: target changed while copying`)
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          await cp(sourcePath, targetPath, { recursive: true, force: true })
         }
       })
     )
@@ -304,7 +328,7 @@ async function cleanup(): Promise<void> {
     })
     .map((log) => rm(path.join(logDir(), log)).catch(() => {}))
 
-  await Promise.all([...cacheCleanup, ...logCleanup])
+  await Promise.all([...cacheCleanup, ...logCleanup, cleanupLegacyAutoRun().catch(() => {})])
 }
 
 async function migrateSubStoreFiles(): Promise<void> {
@@ -404,6 +428,8 @@ async function migrateMihomoConfig(): Promise<void> {
 }
 
 async function migration(): Promise<void> {
+  const { migrateLocalProfiles } = await import('../local/migration')
+  await migrateLocalProfiles()
   await Promise.all([
     migrateSiderOrder(),
     migrateAppTheme(),
@@ -466,6 +492,8 @@ export async function ensureRuntimeFiles(): Promise<void> {
 
 export async function init(): Promise<void> {
   const { sysProxy } = await getAppConfig()
+
+  initResumeRecovery()
 
   const initTasks: Promise<void>[] = [ensureRuntimeFiles(), startSSIDCheck()]
 

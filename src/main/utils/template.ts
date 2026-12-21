@@ -12,17 +12,22 @@ import {
   DEFAULT_NETWORK_INFO_CARD_ORDER,
   DEFAULT_SIDER_ORDER,
   DEFAULT_USE_SUB_STORE,
+  DEFAULT_YAML_MAX_ALIAS_COUNT,
   getDefaultMihomoTunDevice,
   DEFAULT_USE_NAMESERVER_POLICY
 } from '../../shared/appConfig'
 
 export const defaultConfig: IAppConfig = {
+  mcpEnabled: false,
+  mcpAllowWrites: false,
+  mcpAutoApprove: false,
+  mcpPort: 28765,
+  mcpToken: '',
   core: 'mihomo',
   enableSmartCore: false,
   enableSmartOverride: true,
   smartCoreUseLightGBM: false,
   smartCoreCollectData: false,
-  smartCoreStrategy: 'sticky-sessions',
   silentStart: false,
   appTheme: 'system',
   useWindowFrame: false,
@@ -31,6 +36,7 @@ export const defaultConfig: IAppConfig = {
   enableTrafficLogger: DEFAULT_ENABLE_TRAFFIC_LOGGER,
   trayProxyGroupStyle: 'default',
   disableTrayIconColor: false,
+  trayTrafficTextColor: 'auto',
   customTrayIcon: '',
   customTrayIcons: {},
   maxLogDays: 7,
@@ -50,7 +56,9 @@ export const defaultConfig: IAppConfig = {
   autoUpdateProfileOnStart: true,
   silentUpdate: true,
   autoCloseConnection: true,
+  autoCloseConnectionOnlyGroup: false,
   subscriptionTimeout: 30000,
+  yamlMaxAliasCount: DEFAULT_YAML_MAX_ALIAS_COUNT,
   gistAgeEncrypt: false,
   gistAgeRecipient: '',
   gistAgeSecretKey: '',
@@ -58,6 +66,7 @@ export const defaultConfig: IAppConfig = {
   networkInfoCardOrder: DEFAULT_NETWORK_INFO_CARD_ORDER,
   useNameserverPolicy: DEFAULT_USE_NAMESERVER_POLICY,
   controlDns: DEFAULT_CONTROL_DNS,
+  disableDnsOverrideGuard: false,
   controlSniff: DEFAULT_CONTROL_SNIFF,
   floatingWindowCompatMode: true,
   disableHardwareAcceleration: false,
@@ -117,6 +126,11 @@ export const defaultControledMihomoConfig: Partial<IMihomoConfig> = {
   },
   'geo-auto-update': false,
   'geo-update-interval': 24,
+  // Smart 内核自带的 LightGBM 模型更新器，默认值与内核一致（关闭 / 72 小时 /
+  // 空地址即用内核内置地址）。非 Smart 内核会忽略这几个键。
+  'lgbm-auto-update': false,
+  'lgbm-update-interval': 72,
+  'lgbm-url': '',
   'geodata-mode': false,
   'geox-url': {
     geoip: 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip-lite.dat',

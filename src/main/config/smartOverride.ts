@@ -1,6 +1,6 @@
 import { overrideLogger } from '../utils/logger'
 import { getAppConfig } from './app'
-import { addOverrideItem, removeOverrideItem, getOverrideItem } from './override'
+import { addOverrideItem, removeOverrideItem, getOverrideItem, getOverride } from './override'
 
 const SMART_OVERRIDE_ID = 'smart-core-override'
 
@@ -10,7 +10,6 @@ const SMART_OVERRIDE_ID = 'smart-core-override'
 function generateSmartOverrideTemplate(
   useLightGBM: boolean,
   collectData: boolean,
-  strategy: string,
   collectorSize: number
 ): string {
   return `
@@ -86,12 +85,10 @@ function main(config) {
             }
             group.uselightgbm = ${useLightGBM}
             group.collectdata = ${collectData}
-            group.strategy = '${strategy}'
             
-            // 移除 url-test 和 load-balance 特有的配置
+            // 移除 url-test 和 load-balance 特有的配置（tolerance 是 Smart 也支持的选项，保留）
             if (group.url) delete group.url
             if (group.interval) delete group.interval
-            if (group.tolerance) delete group.tolerance
             if (group.lazy) delete group.lazy
             if (group.expected_status) delete group['expected-status']
           }
@@ -200,7 +197,6 @@ function main(config) {
         }
         group.uselightgbm = ${useLightGBM}
         group.collectdata = ${collectData}
-        group.strategy = '${strategy}'
         break
       }
     }
@@ -221,7 +217,6 @@ function main(config) {
           'policy-priority': '',  // policy-priority: <1 means lower priority, >1 means higher priority, the default is 1, pattern support regex and string
           uselightgbm: ${useLightGBM},
           collectdata: ${collectData},
-          strategy: '${strategy}',
           proxies: proxyNames
         }
         config['proxy-groups'].unshift(smartGroup)
@@ -365,7 +360,6 @@ export async function createSmartOverride(): Promise<void> {
     const {
       smartCoreUseLightGBM = false,
       smartCoreCollectData = false,
-      smartCoreStrategy = 'sticky-sessions',
       smartCollectorSize = 100
     } = await getAppConfig()
 
@@ -373,9 +367,15 @@ export async function createSmartOverride(): Promise<void> {
     const template = generateSmartOverrideTemplate(
       smartCoreUseLightGBM,
       smartCoreCollectData,
-      smartCoreStrategy,
       smartCollectorSize
     )
+
+    // 热重载每次生效前都会重新生成覆写，内容未变时跳过写盘，避免无谓的时间戳刷新
+    const existing = await getOverrideItem(SMART_OVERRIDE_ID)
+    if (existing) {
+      const current = await getOverride(SMART_OVERRIDE_ID, 'js')
+      if (current === template) return
+    }
 
     await addOverrideItem({
       id: SMART_OVERRIDE_ID,

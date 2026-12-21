@@ -1,6 +1,6 @@
 import { Button, Card, CardBody, CardFooter, Chip, Progress, Tooltip } from '@heroui/react'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useLocation } from 'react-router-dom'
 import { calcTraffic, calcPercent } from '@renderer/utils/calc'
 import { CgLoadbarDoc } from 'react-icons/cg'
 import { IoMdRefresh } from 'react-icons/io'
@@ -13,6 +13,8 @@ import React, { lazy, Suspense, useState } from 'react'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { TiFolder } from 'react-icons/ti'
 import { useTranslation } from 'react-i18next'
+import { isLocalProfile } from '../../../../shared/local-config'
+import SiderItem from './sider-item'
 
 const ConfigViewer = lazy(() => import('./config-viewer'))
 
@@ -21,19 +23,19 @@ dayjs.locale('zh-cn')
 
 interface Props {
   iconOnly?: boolean
+  expanded?: boolean
 }
 
 const ProfileCard: React.FC<Props> = (props) => {
   const { t } = useTranslation()
   const { appConfig, patchAppConfig } = useAppConfig()
-  const { iconOnly } = props
+  const { iconOnly, expanded } = props
   const {
     profileCardStatus = 'col-span-2',
     profileDisplayDate = 'expire',
     disableAnimations = false
   } = appConfig || {}
   const location = useLocation()
-  const navigate = useNavigate()
   const match = location.pathname.includes('/profiles')
   const [updating, setUpdating] = useState(false)
   const [showRuntimeConfig, setShowRuntimeConfig] = useState(false)
@@ -62,21 +64,13 @@ const ProfileCard: React.FC<Props> = (props) => {
 
   if (iconOnly) {
     return (
-      <div className={`${profileCardStatus} flex justify-center`}>
-        <Tooltip content={t('sider.cards.profiles')} placement="right">
-          <Button
-            size="sm"
-            isIconOnly
-            color={match ? 'primary' : 'default'}
-            variant={match ? 'solid' : 'light'}
-            onPress={() => {
-              navigate('/profiles')
-            }}
-          >
-            <TiFolder className="text-[20px]" />
-          </Button>
-        </Tooltip>
-      </div>
+      <SiderItem
+        className={profileCardStatus}
+        title={t('sider.cards.profiles')}
+        route="/profiles"
+        icon={<TiFolder className="text-[20px]" />}
+        expanded={expanded}
+      />
     )
   }
 
@@ -168,7 +162,7 @@ const ProfileCard: React.FC<Props> = (props) => {
                     }}
                   >
                     {extra.expire
-                      ? dayjs.unix(extra.expire).format('YYYY-MM-DD')
+                      ? new Date(extra.expire * 1000).toLocaleDateString()
                       : t('sider.cards.neverExpire')}
                   </Button>
                 ) : (
@@ -201,7 +195,7 @@ const ProfileCard: React.FC<Props> = (props) => {
                 <small>{dayjs(info.updated).fromNow()}</small>
               </div>
             )}
-            {info.type === 'local' && (
+            {isLocalProfile(info) && (
               <div
                 className={`mt-2 flex justify-between ${match ? 'text-primary-foreground' : 'text-foreground'}`}
               >
@@ -218,7 +212,10 @@ const ProfileCard: React.FC<Props> = (props) => {
               <Progress
                 className="w-full"
                 aria-label={t('sider.cards.trafficUsage')}
-                classNames={{ indicator: match ? 'bg-primary-foreground' : 'bg-foreground' }}
+                classNames={{
+                  track: `h-1.5 ${match ? 'bg-primary-foreground/25' : ''}`,
+                  indicator: match ? 'bg-primary-foreground' : 'bg-foreground'
+                }}
                 value={calcPercent(extra?.upload, extra?.download, extra?.total)}
               />
             )}

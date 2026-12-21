@@ -12,11 +12,12 @@ import {
 } from '@heroui/react'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from '@renderer/components/base/toast'
-import { getProfileStr, setProfileStr } from '@renderer/utils/ipc'
+import { getAppConfig, getProfileStr, setProfileStr } from '@renderer/utils/ipc'
 import { isValidListenAddressFull } from '@renderer/utils/validate'
-import { dump, load } from 'js-yaml'
 import { useTranslation } from 'react-i18next'
 import { IoMdCreate, IoMdTrash, IoMdUndo } from 'react-icons/io'
+import { stringify } from 'yaml'
+import { parseYaml } from '../../../../shared/yaml'
 
 interface Props {
   id: string
@@ -194,6 +195,7 @@ const EditTunnelsModal: React.FC<Props> = (props) => {
   const [newTunnel, setNewTunnel] = useState<TunnelItem>(defaultTunnel)
   const [editingIndex, setEditingIndex] = useState<number | undefined>()
   const [isLoading, setIsLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
   // 保存会整份重写订阅文件，所以只要没成功读到原文就绝不允许保存，
   // 否则 profile 还是初始的 {}，一保存就把用户的订阅内容清空。
   const [loadFailed, setLoadFailed] = useState(false)
@@ -215,8 +217,12 @@ const EditTunnelsModal: React.FC<Props> = (props) => {
       setIsLoading(true)
       setLoadFailed(false)
       try {
-        const content = await getProfileStr(id)
-        const parsed = load(content)
+        const [content, { yamlMaxAliasCount }] = await Promise.all([
+          getProfileStr(id),
+          getAppConfig()
+        ])
+        // 与 main 读订阅一致：同一个解析器、同一个别名上限，未加引号的 short-id 保持原文
+        const parsed = parseYaml(content, { maxAliasCount: yamlMaxAliasCount })
         // 解析结果不是 YAML mapping 时（例如 age 密文、根数组或日期），
         // 旧实现静默退化成 {} 且不提示，保存就会把整份订阅写没。
         if (Object.prototype.toString.call(parsed) !== '[object Object]') {
@@ -293,8 +299,10 @@ const EditTunnelsModal: React.FC<Props> = (props) => {
 
   const handleSave = async (): Promise<void> => {
     // 原文没读到就直接拒绝写回，避免用空对象覆盖订阅
-    if (isLoading || loadFailed) return
+    if (isLoading || loadFailed || saving) return
 
+    // 保存前主进程会先交核心校验，可能要几秒，防止重复提交
+    setSaving(true)
     try {
       const nextProfile: ProfileYaml = { ...profile }
       if (tunnels.length > 0) {
@@ -303,12 +311,15 @@ const EditTunnelsModal: React.FC<Props> = (props) => {
         delete nextProfile.tunnels
       }
 
-      await setProfileStr(id, dump(nextProfile))
+      // compat: 读取端认合并键，字面量 "<<" 键也要加引号，否则读回会被当成合并
+      await setProfileStr(id, stringify(nextProfile, { compat: ['merge'] }))
       onClose()
     } catch (e) {
       toast.error(
         t('profiles.editTunnels.saveError') + ': ' + (e instanceof Error ? e.message : String(e))
       )
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -491,6 +502,7 @@ const EditTunnelsModal: React.FC<Props> = (props) => {
             size="sm"
             color="primary"
             isDisabled={isLoading || loadFailed}
+            isLoading={saving}
             onPress={handleSave}
           >
             {t('common.save')}

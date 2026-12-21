@@ -22,7 +22,8 @@ const DNS: React.FC = () => {
   const {
     nameserverPolicy,
     useNameserverPolicy = DEFAULT_USE_NAMESERVER_POLICY,
-    controlDns = DEFAULT_CONTROL_DNS
+    controlDns = DEFAULT_CONTROL_DNS,
+    disableDnsOverrideGuard = false
   } = appConfig || {}
   const { dns, hosts } = controledMihomoConfig || {}
   const {
@@ -156,11 +157,11 @@ const DNS: React.FC = () => {
 
   const onSave = async (patch: Partial<IMihomoConfig>): Promise<void> => {
     const nextNameserverPolicy = getNameserverPolicy()
-    await patchAppConfig({
-      nameserverPolicy: nextNameserverPolicy,
-      useNameserverPolicy: values.useNameserverPolicy
-    })
     try {
+      await patchAppConfig({
+        nameserverPolicy: nextNameserverPolicy,
+        useNameserverPolicy: values.useNameserverPolicy
+      })
       setChanged(false)
       await patchControledMihomoConfig({
         ...patch,
@@ -211,11 +212,11 @@ const DNS: React.FC = () => {
                   values.nameserverPolicy.map(({ domain, value }) => [domain, value])
                 )
               }
-              const result = { dns: dnsConfig }
-              if (values.useHosts) {
-                result['hosts'] = Object.fromEntries(
-                  values.hosts.map(({ domain, value }) => [domain, value])
-                )
+              const result = {
+                dns: dnsConfig,
+                hosts: values.useHosts
+                  ? Object.fromEntries(values.hosts.map(({ domain, value }) => [domain, value]))
+                  : {}
               }
               onSave(result)
             }}
@@ -232,6 +233,15 @@ const DNS: React.FC = () => {
             isSelected={values.enable}
             onValueChange={(v) => {
               setValues({ ...values, enable: v })
+            }}
+          />
+        </SettingItem>
+        <SettingItem title={t('dns.overrideGuard.disable')} divider>
+          <Switch
+            size="sm"
+            isSelected={disableDnsOverrideGuard}
+            onValueChange={(v) => {
+              void patchAppConfig({ disableDnsOverrideGuard: v })
             }}
           />
         </SettingItem>

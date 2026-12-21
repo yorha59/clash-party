@@ -1,40 +1,49 @@
 import {
   Button,
   Card,
-  CardBody,
-  CardFooter,
-  Chip,
   Dropdown,
   DropdownItem,
   DropdownMenu,
   DropdownTrigger,
-  Progress,
+  Modal,
+  ModalBody,
+  ModalContent,
+  ModalHeader,
   Tooltip
 } from '@heroui/react'
-import { calcPercent, calcTraffic } from '@renderer/utils/calc'
 import { IoMdMore, IoMdRefresh } from 'react-icons/io'
 import dayjs from '@renderer/utils/dayjs'
 import React, { Key, useMemo, useState } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import { openFile, updatePluginProfile } from '@renderer/utils/ipc'
-import { useAppConfig } from '@renderer/hooks/use-app-config'
+import {
+  exportLocalConfig,
+  getProfileStr,
+  openFile,
+  setProfileStr,
+  updatePluginProfile
+} from '@renderer/utils/ipc'
+import { showError } from '@renderer/utils/error-display'
+import { toast } from '@renderer/components/base/toast'
 import { useTranslation } from 'react-i18next'
 import BaseConfirmModal from '../base/base-confirm-modal'
-import EditRulesModal from './edit-rules-modal'
+import LocalNodes from '../local/local-nodes'
+import { isLocalProfile, type LocalSource } from '../../../../shared/local-config'
 import EditTunnelsModal from './edit-tunnels-modal'
+import EditRulesModal from './edit-rules-modal'
 import EditInfoModal from './edit-info-modal'
 import EditFileModal from './edit-file-modal'
 import QrCodeModal from './qr-code-modal'
+import ProfileCardContent from './profile-card-content'
 
 interface Props {
   info: IProfileItem
   isCurrent: boolean
-  addProfileItem: (item: Partial<IProfileItem>) => Promise<void>
-  updateProfileItem: (item: IProfileItem) => Promise<void>
-  removeProfileItem: (id: string) => Promise<void>
+  source?: LocalSource
+  addProfileItem: (item: Partial<IProfileItem>) => Promise<boolean | void>
+  removeProfileItem: (id: string) => Promise<boolean | void>
   mutateProfileConfig: () => void
-  onPress: () => Promise<void>
+  onPress?: () => Promise<void>
 }
 
 interface MenuItem {
@@ -48,24 +57,21 @@ const ProfileItem: React.FC<Props> = (props) => {
   const { t } = useTranslation()
   const {
     info,
+    source,
     addProfileItem,
     removeProfileItem,
     mutateProfileConfig,
-    updateProfileItem,
     onPress,
     isCurrent
   } = props
-  const extra = info?.extra
-  const usage = (extra?.upload ?? 0) + (extra?.download ?? 0)
-  const total = extra?.total ?? 0
-  const { appConfig, patchAppConfig } = useAppConfig()
-  const { profileDisplayDate = 'expire' } = appConfig || {}
+  const isSource = Boolean(source)
   const [updating, setUpdating] = useState(false)
   const [openInfoEditor, setOpenInfoEditor] = useState(false)
   const [openFileEditor, setOpenFileEditor] = useState(false)
   const [openRulesEditor, setOpenRulesEditor] = useState(false)
   const [openTunnelsEditor, setOpenTunnelsEditor] = useState(false)
   const [openQrCode, setOpenQrCode] = useState(false)
+  const [openLocalNodes, setOpenLocalNodes] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const {
@@ -136,7 +142,7 @@ const ProfileItem: React.FC<Props> = (props) => {
         className: ''
       } as MenuItem)
     }
-    if (info.home) {
+    if (info.customHome || info.home) {
       list.unshift({
         key: 'home',
         label: t('profiles.home'),
@@ -145,8 +151,30 @@ const ProfileItem: React.FC<Props> = (props) => {
         className: ''
       } as MenuItem)
     }
-    return list
-  }, [info, t])
+    if (isLocalProfile(info)) {
+      list.splice(
+        3,
+        0,
+        {
+          key: 'local-nodes',
+          label: t('profiles.localNodes'),
+          showDivider: false,
+          color: 'default',
+          className: ''
+        },
+        {
+          key: 'local-export',
+          label: t('profiles.exportLocal'),
+          showDivider: true,
+          color: 'default',
+          className: ''
+        }
+      )
+    }
+    return isSource
+      ? list.filter((item) => item.key !== 'edit-rules' && item.key !== 'edit-tunnels')
+      : list
+  }, [info, t, isSource])
 
   const onMenuAction = async (key: Key): Promise<void> => {
     switch (key) {
@@ -180,7 +208,21 @@ const ProfileItem: React.FC<Props> = (props) => {
         break
       }
       case 'home': {
-        open(info.home)
+        open(info.customHome || info.home)
+        break
+      }
+      case 'local-nodes': {
+        setOpenLocalNodes(true)
+        break
+      }
+      case 'local-export': {
+        try {
+          const result = await exportLocalConfig(info.id)
+          if (result.path) toast.success(result.path)
+          else if (result.errors.length) toast.error(result.errors.join('\n'))
+        } catch (error) {
+          toast.error(String(error))
+        }
         break
       }
     }
@@ -226,7 +268,7 @@ const ProfileItem: React.FC<Props> = (props) => {
 
     // 处理卡片选中
     if (!isActuallyDragging && !isDragging && clickStartPos) {
-      onPress()
+      onPress?.()
     }
 
     cleanup()
@@ -243,19 +285,32 @@ const ProfileItem: React.FC<Props> = (props) => {
       }}
     >
       {openFileEditor && <EditFileModal id={info.id} onClose={() => setOpenFileEditor(false)} />}
-      {openRulesEditor && <EditRulesModal id={info.id} onClose={() => setOpenRulesEditor(false)} />}
-      {openTunnelsEditor && (
+      {!isSource && openRulesEditor && (
+        <EditRulesModal id={info.id} onClose={() => setOpenRulesEditor(false)} />
+      )}
+      {openLocalNodes && (
+        <Modal
+          size="3xl"
+          scrollBehavior="inside"
+          isOpen
+          onOpenChange={() => setOpenLocalNodes(false)}
+        >
+          <ModalContent>
+            <ModalHeader>{t('profiles.localNodes')}</ModalHeader>
+            <ModalBody>
+              <LocalNodes profileId={info.id} />
+            </ModalBody>
+          </ModalContent>
+        </Modal>
+      )}
+      {!isSource && openTunnelsEditor && (
         <EditTunnelsModal id={info.id} onClose={() => setOpenTunnelsEditor(false)} />
       )}
       {openQrCode && info.url && (
         <QrCodeModal title={info.name} url={info.url} onClose={() => setOpenQrCode(false)} />
       )}
       {openInfoEditor && (
-        <EditInfoModal
-          item={info}
-          onClose={() => setOpenInfoEditor(false)}
-          updateProfileItem={updateProfileItem}
-        />
+        <EditInfoModal item={info} source={source} onClose={() => setOpenInfoEditor(false)} />
       )}
       {showDeleteConfirm && (
         <BaseConfirmModal
@@ -276,7 +331,7 @@ const ProfileItem: React.FC<Props> = (props) => {
         fullWidth
         isPressable={false}
         onContextMenu={handleContextMenu}
-        className={`${isCurrent ? 'bg-primary' : ''} cursor-pointer transition-colors duration-150`}
+        className={`${isCurrent ? 'bg-primary' : ''} ${onPress ? 'cursor-pointer' : 'cursor-default'} transition-colors duration-150`}
       >
         <div
           ref={setNodeRef}
@@ -287,40 +342,49 @@ const ProfileItem: React.FC<Props> = (props) => {
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
         >
-          <CardBody className="pb-1">
-            <div className="flex justify-between h-8">
-              <h3
-                title={info?.name}
-                className={`text-ellipsis whitespace-nowrap overflow-hidden text-md font-bold leading-8 ${isCurrent ? 'text-primary-foreground' : 'text-foreground'}`}
-              >
-                {info?.name}
-              </h3>
+          <ProfileCardContent
+            info={info}
+            isCurrent={isCurrent}
+            actions={
               <div className="flex">
-                {(info.type === 'remote' || info.type === 'plugin') && (
-                  <Tooltip placement="left" content={dayjs(info.updated).fromNow()}>
-                    <Button
-                      isIconOnly
-                      size="sm"
-                      variant="light"
+                <Tooltip
+                  placement="left"
+                  content={
+                    info.type === 'local' && !info.pluginId
+                      ? t('common.error.reload')
+                      : dayjs(info.updated).fromNow()
+                  }
+                >
+                  <Button
+                    isIconOnly
+                    aria-label={
+                      info.type === 'local' && !info.pluginId
+                        ? t('common.error.reload')
+                        : t('common.refresh')
+                    }
+                    size="sm"
+                    variant="light"
+                    color="default"
+                    isDisabled={updating}
+                    onPress={async () => {
+                      try {
+                        setUpdating(true)
+                        if (info.type === 'remote') await addProfileItem(info)
+                        else if (info.pluginId) await updatePluginProfile(info.pluginId, true)
+                        else await setProfileStr(info.id, await getProfileStr(info.id))
+                      } catch (error) {
+                        await showError(error, t('common.error.updateProfileFailed'))
+                      } finally {
+                        setUpdating(false)
+                      }
+                    }}
+                  >
+                    <IoMdRefresh
                       color="default"
-                      disabled={updating || (info.type === 'plugin' && !info.pluginId)}
-                      onPress={async () => {
-                        try {
-                          setUpdating(true)
-                          if (info.type === 'remote') await addProfileItem(info)
-                          else if (info.pluginId) await updatePluginProfile(info.pluginId, true)
-                        } finally {
-                          setUpdating(false)
-                        }
-                      }}
-                    >
-                      <IoMdRefresh
-                        color="default"
-                        className={`${isCurrent ? 'text-primary-foreground' : 'text-foreground'} text-[24px] ${updating ? 'animate-spin' : ''}`}
-                      />
-                    </Button>
-                  </Tooltip>
-                )}
+                      className={`${isCurrent ? 'text-primary-foreground' : 'text-foreground'} text-[24px] ${updating ? 'animate-spin' : ''}`}
+                    />
+                  </Button>
+                </Tooltip>
 
                 <Dropdown isOpen={dropdownOpen} onOpenChange={setDropdownOpen}>
                   <DropdownTrigger>
@@ -345,79 +409,8 @@ const ProfileItem: React.FC<Props> = (props) => {
                   </DropdownMenu>
                 </Dropdown>
               </div>
-            </div>
-            {info.type === 'remote' && extra && (
-              <div
-                className={`mt-2 flex justify-between ${isCurrent ? 'text-primary-foreground' : 'text-foreground'}`}
-              >
-                <small>{`${calcTraffic(usage)}/${calcTraffic(total)}`}</small>
-                {profileDisplayDate === 'expire' ? (
-                  <Button
-                    size="sm"
-                    variant="light"
-                    className={`h-5 p-1 m-0 ${isCurrent ? 'text-primary-foreground' : 'text-foreground'}`}
-                    onPress={async () => {
-                      await patchAppConfig({ profileDisplayDate: 'update' })
-                    }}
-                  >
-                    {extra.expire
-                      ? dayjs.unix(extra.expire).format('YYYY-MM-DD')
-                      : t('profiles.neverExpire')}
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="light"
-                    className={`h-5 p-1 m-0 ${isCurrent ? 'text-primary-foreground' : 'text-foreground'}`}
-                    onPress={async () => {
-                      await patchAppConfig({ profileDisplayDate: 'expire' })
-                    }}
-                  >
-                    {dayjs(info.updated).fromNow()}
-                  </Button>
-                )}
-              </div>
-            )}
-          </CardBody>
-          <CardFooter className="pt-0">
-            {info.type === 'remote' && !extra && (
-              <div
-                className={`w-full mt-2 flex justify-between ${isCurrent ? 'text-primary-foreground' : 'text-foreground'}`}
-              >
-                <Chip
-                  size="sm"
-                  variant="bordered"
-                  className={`${isCurrent ? 'text-primary-foreground border-primary-foreground' : 'border-primary text-primary'}`}
-                >
-                  {t('profiles.remote')}
-                </Chip>
-                <small>{dayjs(info.updated).fromNow()}</small>
-              </div>
-            )}
-            {info.type === 'local' && (
-              <div
-                className={`mt-2 flex justify-between ${isCurrent ? 'text-primary-foreground' : 'text-foreground'}`}
-              >
-                <Chip
-                  size="sm"
-                  variant="bordered"
-                  className={`${isCurrent ? 'text-primary-foreground border-primary-foreground' : 'border-primary text-primary'}`}
-                >
-                  {t('profiles.local')}
-                </Chip>
-              </div>
-            )}
-            {extra && (
-              <Progress
-                className="w-full"
-                aria-label={t('profiles.trafficUsage')}
-                classNames={{
-                  indicator: isCurrent ? 'bg-primary-foreground' : 'bg-foreground'
-                }}
-                value={calcPercent(extra?.upload, extra?.download, extra?.total)}
-              />
-            )}
-          </CardFooter>
+            }
+          />
         </div>
       </Card>
     </div>

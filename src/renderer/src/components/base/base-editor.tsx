@@ -89,6 +89,7 @@ export const BaseEditor: React.FC<Props> = (props) => {
   const { value, readOnly = false, language, onChange } = props
 
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor>(undefined)
+  const modelRef = useRef<monaco.editor.ITextModel>(undefined)
 
   const editorWillMount = (): void => {
     monacoInitialization()
@@ -99,19 +100,16 @@ export const BaseEditor: React.FC<Props> = (props) => {
 
     const uri = monaco.Uri.parse(`${nanoid()}.${language === 'yaml' ? 'clash' : ''}.${language}`)
     const model = monaco.editor.createModel(value, language, uri)
+    modelRef.current = model
     editorRef.current?.setModel(model)
   }
 
   useEffect(() => {
-    window.onresize = (): void => {
-      setTimeout(() => {
-        editorRef.current?.layout()
-      }, 0)
-    }
     return (): void => {
-      window.onresize = null
       editorRef.current?.dispose()
       editorRef.current = undefined
+      modelRef.current?.dispose()
+      modelRef.current = undefined
     }
   }, [])
 
@@ -122,6 +120,7 @@ export const BaseEditor: React.FC<Props> = (props) => {
       height="100%"
       theme={trueTheme?.includes('light') ? 'vs' : 'vs-dark'}
       options={{
+        automaticLayout: true,
         tabSize: ['yaml', 'javascript', 'json'].includes(language) ? 2 : 4, // 根据语言类型设置缩进大小
         minimap: {
           enabled: document.documentElement.clientWidth >= 1500 // 超过一定宽度显示 minimap 滚动条
@@ -140,7 +139,6 @@ export const BaseEditor: React.FC<Props> = (props) => {
       }}
       editorWillMount={editorWillMount}
       editorDidMount={editorDidMount}
-      editorWillUnmount={(): void => {}}
       onChange={onChange}
     />
   )
